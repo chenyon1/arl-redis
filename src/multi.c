@@ -522,6 +522,7 @@ size_t multiStateMemOverhead(client *c) {
     if (!c->mstate) return mem;
     mem += c->mstate->argv_len_sums;
     /* Reserved memory for queued multi commands. */
-    mem += c->mstate->alloc_count * sizeof(pendingCommand);
+    mem += c->mstate->alloc_count * sizeof(pendingCommand*);
+    mem += c->mstate->count * sizeof(pendingCommand);
     return mem;
 }
