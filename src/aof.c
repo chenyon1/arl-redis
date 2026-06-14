@@ -1681,6 +1681,11 @@ int loadSingleAppendOnlyFile(char *filename) {
             queueMultiCommand(fakeClient, cmd->flags);
         } else {
             cmd->proc(fakeClient);
+            /* AOF replay bypasses call()/afterCommand(); drain the per-key
+             * post-notification queue here so module callbacks fire once per
+             * replayed single command*/
+            if (server.has_pending_keyed_post_notif_jobs)
+                firePostKeyedNotificationJobs();
             fakeClient->all_argv_len_sum = 0; /* Otherwise no one cleans this up and we reach cleanup with it non-zero */
         }
 
@@ -1760,6 +1765,8 @@ fmterr: /* Format error. */
     /* fall through to cleanup. */
 
 cleanup:
+    if (server.has_pending_keyed_post_notif_jobs)
+        firePostKeyedNotificationJobs();
     if (fakeClient) freeClient(fakeClient);
     server.current_client = old_cur_client;
     server.executing_client = old_exec_client;

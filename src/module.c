@@ -307,7 +307,8 @@ typedef int (*RedisModuleNotificationFunc) (RedisModuleCtx *ctx, int type, const
 typedef void (*RedisModuleNotificationWithSubkeysFunc)(RedisModuleCtx *ctx, int type, const char *event, RedisModuleString *key, RedisModuleString **subkeys, int count);
 
 /* Function pointer type for post jobs */
-typedef void (*RedisModulePostNotificationJobFunc) (RedisModuleCtx *ctx, void *pd);
+typedef void (*RedisModulePostNotifyJobFunc) (RedisModuleCtx *ctx, void *pd);
+typedef void (*RedisModulePostNotifyJobPerKeyFunc) (RedisModuleCtx *ctx, RedisModuleString *key, void *pd);
 
 /* Keyspace notification subscriber information.
  * See RM_SubscribeToKeyspaceEvents() for more information. */
@@ -330,11 +331,20 @@ typedef struct RedisModuleKeyspaceSubscriber {
 typedef struct RedisModulePostExecUnitJob {
     /* The module subscribed to the event */
     RedisModule *module;
-    RedisModulePostNotificationJobFunc callback;
+    RedisModulePostNotifyJobFunc callback;
     void *pd;
     void (*free_pd)(void*);
     int dbid;
 } RedisModulePostExecUnitJob;
+
+typedef struct RedisModulePostKeyedNotificationJob {
+    RedisModule *module;
+    RedisModulePostNotifyJobPerKeyFunc callback;
+    RedisModuleString *key; /* Owned reference; freed after the callback runs. */
+    void *pd;
+    void (*free_pd)(void*);
+    int dbid;
+} RedisModulePostKeyedNotificationJob;
 
 /* The module keyspace notification subscribers list */
 static list *moduleKeyspaceSubscribers;
@@ -344,8 +354,14 @@ static list *moduleKeyspaceSubscribers;
 static int moduleKeyspaceSubscribersTypes = 0;
 static int moduleKeyspaceSubscribersWithSubkeysTypes = 0;
 
-/* The module post keyspace jobs list */
+/* The module post keyspace jobs list. */
 static list *modulePostExecUnitJobs;
+
+/* The module per-key post-notification jobs list (fired at the tail of every
+ * call(), so each sub-command boundary inside MULTI/EXEC is observed). */
+static list *modulePostKeyedNotificationJobs;
+
+static int keyedPostNotifRMCallWarned = 0;
 
 /* Data structures related to the exported dictionary data structure. */
 typedef struct RedisModuleDict {
@@ -6812,7 +6828,9 @@ fmterr:
  * NULL is returned and errno is set to the following values:
  *
  * * EBADF: wrong format specifier.
- * * EINVAL: wrong command arity.
+ * * EINVAL: wrong command arity, or the command was issued from within a
+ *           per-key post-notification callback (RM_AddPostNotificationJobForKey),
+ *           where commands are not allowed.
  * * ENOENT: command does not exist.
  * * EPERM: operation in Cluster instance with key in non local slot.
  * * EROFS: operation in Cluster instance when a write command is sent
@@ -6896,6 +6914,28 @@ RedisModuleCallReply *RM_Call(RedisModuleCtx *ctx, const char *cmdname, const ch
          * handle this error and decide how to continue. It is not an error that
          * should be propagated to the user. */
         errno = EBADF;
+        goto cleanup;
+    }
+
+    /* Enforce the per-key post-notification contract: a per-key callback
+     * (registered via RM_AddPostNotificationJobForKey) MUST NOT issue
+     * commands. */
+    if (server.firing_keyed_post_notif_jobs) {
+        /* Calling a command from within a per-key post-notification callback is
+         * a misuse of the API. */
+        if (!keyedPostNotifRMCallWarned) {
+            serverLog(LL_WARNING,
+                      "RM_Call('%s') refused: commands are not allowed from "
+                      "within a per-key post-notification callback "
+                      "(RM_AddPostNotificationJobForKey).", cmdname);
+            keyedPostNotifRMCallWarned = 1;
+        }
+        errno = EINVAL;
+        if (error_as_call_replies) {
+            sds msg = sdsnew("RM_Call is not allowed from within a per-key "
+                             "post-notification callback");
+            reply = callReplyCreateError(msg, ctx);
+        }
         goto cleanup;
     }
 
@@ -9443,6 +9483,40 @@ void firePostExecutionUnitJobs(void) {
     exitExecutionUnit();
 }
 
+/* Drain the keyed post-notification jobs queued during the current call().
+ * Invoked at the tail of every call() (see afterCommand), so callbacks fire
+ * between sub-commands inside MULTI/EXEC.
+ *
+ * Also invoked from the AOF replay loop in loadSingleAppendOnlyFile after
+ * each single command
+ */
+__attribute__((noinline,cold)) void firePostKeyedNotificationJobs(void) {
+    /* Reentrance guard, avoid recursive calls */
+    if (server.firing_keyed_post_notif_jobs) return;
+    server.firing_keyed_post_notif_jobs = 1;
+    keyedPostNotifRMCallWarned = 0;
+    enterExecutionUnit(0, 0);
+    while (listLength(modulePostKeyedNotificationJobs) > 0) {
+        listNode *ln = listFirst(modulePostKeyedNotificationJobs);
+        RedisModulePostKeyedNotificationJob *job = listNodeValue(ln);
+        listDelNode(modulePostKeyedNotificationJobs, ln);
+
+        RedisModuleCtx ctx;
+        moduleCreateContext(&ctx, job->module, REDISMODULE_CTX_TEMP_CLIENT);
+        selectDb(ctx.client, job->dbid);
+
+        job->callback(&ctx, job->key, job->pd);
+        if (job->free_pd) job->free_pd(job->pd);
+        decrRefCount(job->key);
+
+        moduleFreeContext(&ctx);
+        zfree(job);
+    }
+    exitExecutionUnit();
+    server.firing_keyed_post_notif_jobs = 0;
+    server.has_pending_keyed_post_notif_jobs = 0;
+}
+
 /* When running inside a key space notification callback, it is dangerous and highly discouraged to perform any write
  * operation (See `RM_SubscribeToKeyspaceEvents`). In order to still perform write actions in this scenario,
  * Redis provides `RM_AddPostNotificationJob` API. The API allows to register a job callback which Redis will call
@@ -9460,7 +9534,7 @@ void firePostExecutionUnitJobs(void) {
  *
  * Return REDISMODULE_OK on success and REDISMODULE_ERR if was called while loading data from disk (AOF or RDB) or
  * if the instance is a readonly replica. */
-int RM_AddPostNotificationJob(RedisModuleCtx *ctx, RedisModulePostNotificationJobFunc callback, void *privdata, void (*free_privdata)(void*)) {
+int RM_AddPostNotificationJob(RedisModuleCtx *ctx, RedisModulePostNotifyJobFunc callback, void *privdata, void (*free_privdata)(void*)) {
     if (server.loading|| (server.masterhost && server.repl_slave_ro)) {
         return REDISMODULE_ERR;
     }
@@ -9472,6 +9546,79 @@ int RM_AddPostNotificationJob(RedisModuleCtx *ctx, RedisModulePostNotificationJo
     job->dbid = ctx->client->db->id;
 
     listAddNodeTail(modulePostExecUnitJobs, job);
+    return REDISMODULE_OK;
+}
+
+/* Sibling of `RM_AddPostNotificationJob` that fires per-key. May only be
+ * called from within a keyspace-notification handler (the single-key context
+ * the API is scoped to). Each call binds the job to the caller-supplied
+ * `key`, so multi-key commands such as MSET (which emit one notification per
+ * key) may register one job per affected key.
+ *
+ * Firing schedule (superset of `RM_AddPostNotificationJob`):
+ *  - At the tail of every `call()`, so per-key effects are observable between
+ *    MULTI/EXEC sub-commands.
+ *  - At the end of the outermost execution unit, alongside the regular
+ *    post-notification jobs.
+ *  - During AOF replay, at the tail of every replayed command — single
+ *    commands and each sub-command of MULTI/EXEC.
+ *
+ * Jobs fire in submission order. `key` must be a valid RedisModuleString; the
+ * implementation takes its own reference and the caller retains ownership of
+ * its own reference. `free_pd` may be NULL.
+ *
+ * Cross-phase contract:
+ *  - The callback MUST only touch non-replicated, non-AOF-persisted state,
+ *    such as module-attached key metadata via `RM_SetKeyMeta` /
+ *    `RM_GetKeyMeta`. The same callback fires on the master, on every
+ *    replica receiving master-propagated commands, and during AOF replay;
+ *    each instance maintains its own per-key state independently and they
+ *    converge because they all run the same callback over the same KSN
+ *    stream.
+ *  - Touching the keyspace from inside the callback (e.g.
+ *    `RM_Call(..., "!...")`) is a contract violation: on AOF replay it
+ *    amplifies the AOF; on a replica it diverges the replica from its
+ *    master. The runtime enforces this — RM_Call is refused (returns NULL
+ *    with errno == EINVAL and a warning logged, or a `-ERR` call-reply when
+ *    CALL_REPLIES_AS_ERRORS is requested) for the whole duration of the
+ *    per-key drain.
+ *
+ * Return REDISMODULE_OK on success and REDISMODULE_ERR if called outside a
+ * keyspace-notification handler. The API is permitted on read-only replicas
+ * during AOF replay, so per-key state stays continuously in sync with
+ * the keyspace events the instance observes. */
+int RM_AddPostNotificationJobForKey(RedisModuleCtx *ctx, RedisModulePostNotifyJobPerKeyFunc callback, RedisModuleString *key, void *privdata, void (*free_privdata)(void*)) {
+
+    /* The API is only meaningful from inside a keyspace-notification handler:
+     * that is the single-key context the per-key contract is scoped to. */
+    if (!server.in_keyspace_notification) {
+        serverLog(LL_WARNING,
+            "API misuse detected in module %s: "
+            "RedisModule_AddPostNotificationJobForKey called outside a "
+            "keyspace-notification handler.",
+            ctx->module->name);
+        return REDISMODULE_ERR;
+    }
+
+    if (!callback || !key) {
+      serverLog(LL_WARNING,
+            "API misuse detected in module %s: "
+            "RedisModule_AddPostNotificationJobForKey called with NULL callback or key.",
+            ctx->module->name);
+      return REDISMODULE_ERR;
+    }
+
+    RedisModulePostKeyedNotificationJob *job = zmalloc(sizeof(*job));
+    job->module = ctx->module;
+    job->callback = callback;
+    job->key = key;
+    incrRefCount(job->key);
+    job->pd = privdata;
+    job->free_pd = free_privdata;
+    job->dbid = ctx->client->db->id;
+    listAddNodeTail(modulePostKeyedNotificationJobs, job);
+    /* Arm the fast-path hint so the hot command path knows a drain is due. */
+    server.has_pending_keyed_post_notif_jobs = 1;
     return REDISMODULE_OK;
 }
 
@@ -9534,6 +9681,9 @@ void moduleNotifyKeyspaceEvent(int type, const char *event, robj *key, int dbid,
      * but we do not want to update the cached time */
     enterExecutionUnit(0, 0);
 
+    /* Mark that we are inside a keyspace-notification dispatch. */
+    server.in_keyspace_notification++;
+
     listIter li;
     listNode *ln;
     listRewind(moduleKeyspaceSubscribers,&li);
@@ -9581,6 +9731,7 @@ void moduleNotifyKeyspaceEvent(int type, const char *event, robj *key, int dbid,
         }
     }
 
+    server.in_keyspace_notification--;
     exitExecutionUnit();
 }
 
@@ -9597,6 +9748,31 @@ void moduleUnsubscribeNotifications(RedisModule *module) {
         }
     }
     moduleUpdateKeyspaceSubscribersTypes();
+}
+
+/* Drop any post-notification jobs still queued for this module upon unloading. */
+void moduleUnregisterPostNotificationJobs(RedisModule *module) {
+    listIter li;
+    listNode *ln;
+
+    listRewind(modulePostExecUnitJobs, &li);
+    while ((ln = listNext(&li))) {
+        RedisModulePostExecUnitJob *job = ln->value;
+        if (job->module != module) continue;
+        if (job->free_pd) job->free_pd(job->pd);
+        listDelNode(modulePostExecUnitJobs, ln);
+        zfree(job);
+    }
+
+    listRewind(modulePostKeyedNotificationJobs, &li);
+    while ((ln = listNext(&li))) {
+        RedisModulePostKeyedNotificationJob *job = ln->value;
+        if (job->module != module) continue;
+        if (job->free_pd) job->free_pd(job->pd);
+        decrRefCount(job->key);
+        listDelNode(modulePostKeyedNotificationJobs, ln);
+        zfree(job);
+    }
 }
 
 /* --------------------------------------------------------------------------
@@ -13057,6 +13233,7 @@ void moduleInitModulesSystem(void) {
     moduleKeyspaceSubscribers = listCreate();
 
     modulePostExecUnitJobs = listCreate();
+    modulePostKeyedNotificationJobs = listCreate();
 
     /* Set up filter list */
     moduleCommandFilters = listCreate();
@@ -13349,6 +13526,7 @@ void moduleUnregisterCleanup(RedisModule *module) {
     moduleFreeAuthenticatedClients(module);
     moduleUnregisterCommands(module);
     moduleUnsubscribeNotifications(module);
+    moduleUnregisterPostNotificationJobs(module);
     moduleUnregisterSharedAPI(module);
     moduleUnregisterUsedAPI(module);
     moduleUnregisterFilters(module);
@@ -15596,6 +15774,7 @@ void moduleRegisterCoreAPI(void) {
     REGISTER_API(SubscribeToKeyspaceEventsWithSubkeys);
     REGISTER_API(UnsubscribeFromKeyspaceEventsWithSubkeys);
     REGISTER_API(AddPostNotificationJob);
+    REGISTER_API(AddPostNotificationJobForKey);
     REGISTER_API(RegisterClusterMessageReceiver);
     REGISTER_API(SendClusterMessage);
     REGISTER_API(GetClusterNodeInfo);
