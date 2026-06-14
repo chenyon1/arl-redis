@@ -582,6 +582,124 @@ run_solo {defrag} {
             $rd_pubsub close
         }
 
+        test "Active defrag pubsub multi-user subscriptions: $type" {
+            # This test verifies that active defrag correctly handles the
+            # two-level pubsub_subscriptions dict (outer dict keyed by user*,
+            # inner dicts for channels/patterns/shard_channels).  Two clients
+            # subscribe under different ACL users so the outer dict has
+            # multiple entries, exercising the full defrag iteration path.
+
+            r flushdb
+            r config set hz 100
+            r config set activedefrag no
+            wait_for_defrag_stop 500 100
+            r config resetstat
+            r config set active-defrag-threshold-lower 5
+            r config set active-defrag-cycle-min 65
+            r config set active-defrag-cycle-max 75
+            r config set active-defrag-ignore-bytes 1500kb
+            r config set maxmemory 0
+
+            # Create a second ACL user so we have two distinct user* keys
+            # in each client's pubsub_subscriptions dict.
+            r ACL SETUSER defraguser on nopass ~* &* +@all
+
+            set n 25000
+            set dummy_channel "[string repeat x 400]"
+            set rd_default [redis_deferring_client]
+            set rd_extra [redis_deferring_client]
+            $rd_extra AUTH defraguser defraguser
+            $rd_extra read
+
+            # Subscribe to 25k channels, alternating between the two clients.
+            # After each subscription, create a filler key of similar size via
+            # SETBIT.  This interleaves subscription allocations with filler
+            # allocations in memory, which is needed to create fragmentation
+            # when the fillers are deleted later.
+            set rd_filler [redis_deferring_client]
+            for {set j 0} {$j < $n} {incr j} {
+                set channel_name "$dummy_channel[format "%06d" $j]"
+                if {$j % 2 == 0} {
+                    $rd_default subscribe $channel_name
+                    $rd_default read
+                } else {
+                    $rd_extra subscribe $channel_name
+                    $rd_extra read
+                }
+                # Create a ~400 byte filler key interleaved with subscription allocs
+                $rd_filler setbit k$j [expr {[string length $channel_name] * 8}] 1
+                $rd_filler read
+            }
+
+            # Sanity: fragmentation should be low right after populating
+            after 120 ;# serverCron only updates the info once in 100ms
+            assert_lessthan [s allocator_frag_ratio] 1.1
+
+            # Delete all filler keys to punch holes in memory and create
+            # fragmentation.  Use batching to avoid TCP deadlock.
+            set batch_size 1000
+            for {set j 0} {$j < $n} {incr j} {
+                $rd_filler del k$j
+                if {($j + 1) % $batch_size == 0} {
+                    for {set i 0} {$i < $batch_size} {incr i} {
+                        $rd_filler read
+                    }
+                }
+            }
+            set remaining [expr {$n % $batch_size}]
+            for {set j 0} {$j < $remaining} {incr j} { $rd_filler read }
+            if {$type eq "cluster"} {
+                $rd_filler config resetstat
+                $rd_filler read
+            }
+            $rd_filler close
+
+            # Verify fragmentation is high enough for defrag to kick in
+            after 120 ;# serverCron only updates the info once in 100ms
+            assert_morethan [s allocator_frag_ratio] 1.35
+
+            # Enable active defrag and wait for it to compact memory
+            catch {r config set activedefrag yes} e
+            if {[r config get activedefrag] eq "activedefrag yes"} {
+                # Wait for defrag to start working (decision once a second)
+                wait_for_condition 50 100 {
+                    [s total_active_defrag_time] ne 0
+                } else {
+                    after 120
+                    puts [r info memory]
+                    puts [r info stats]
+                    puts [r memory malloc-stats]
+                    fail "defrag not started."
+                }
+
+                # Wait for defrag to finish and verify fragmentation dropped
+                wait_for_defrag_stop 500 100 1.1
+
+                after 120 ;# serverCron only updates the info once in 100ms
+            }
+
+            # Verify data integrity: publish to every channel and confirm the
+            # correct client receives the message.  If defrag corrupted any
+            # channel name, dict pointer, or subscription structure, this will
+            # fail or crash the server.
+            for {set j 0} {$j < $n} {incr j} {
+                set channel "$dummy_channel[format "%06d" $j]"
+                r publish $channel "hello"
+                if {$j % 2 == 0} {
+                    assert_equal "message $channel hello" [$rd_default read]
+                    $rd_default unsubscribe $channel
+                    $rd_default read
+                } else {
+                    assert_equal "message $channel hello" [$rd_extra read]
+                    $rd_extra unsubscribe $channel
+                    $rd_extra read
+                }
+            }
+            $rd_default close
+            $rd_extra close
+            r ACL DELUSER defraguser
+        }
+
         test "Active defrag IDMP streams: $type" {
             r flushdb
             r config set hz 100

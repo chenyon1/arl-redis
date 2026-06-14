@@ -20,7 +20,6 @@
  * for pubsub and pubsubshard feature. */
 typedef struct pubsubtype {
     int shard;
-    dict *(*clientPubSubChannels)(client*);
     int (*subscriptionCount)(client*);
     kvstore **serverPubSubChannels;
     robj **subscribeMsg;
@@ -28,25 +27,80 @@ typedef struct pubsubtype {
     robj **messageBulk;
 }pubsubtype;
 
-/*
- * Get client's global Pub/Sub channels subscription count.
- */
-int clientSubscriptionsCount(client *c);
+/* --------------------------------------------------------------------------
+ * Per-user subscription dict helpers
+ * -------------------------------------------------------------------------- */
 
-/*
- * Get client's shard level Pub/Sub channels subscription count.
- */
-int clientShardSubscriptionsCount(client *c);
+static void freePubsubUserSubs(dict *d, void *val) {
+    UNUSED(d);
+    pubsubUserSubs *subs = val;
+    dictRelease(subs->channels);
+    dictRelease(subs->patterns);
+    dictRelease(subs->shard_channels);
+    zfree(subs);
+}
 
-/*
- * Get client's global Pub/Sub channels dict.
- */
-dict* getClientPubSubChannels(client *c);
+dictType pubsubSubscriptionsDictType = {
+    dictPtrHash,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    freePubsubUserSubs,
+    NULL
+};
 
-/*
- * Get client's shard level Pub/Sub channels dict.
- */
-dict* getClientPubSubShardChannels(client *c);
+static dictType pubsubNoDestructorDictType = {
+    dictPtrHash,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL
+};
+
+/* Sentinel user for clients with c->user == NULL (e.g. CLIENT_MASTER,
+ * module temp clients with RM_Call "K" flag).  This is a static object
+ * that is never registered in the ACL system, so no ACL operation will
+ * ever match or dereference it.  It lets us keep a non-NULL dict key
+ * in pubsub_subscriptions without changing protocol behaviour. */
+static user pubsubNoAuthUser;
+
+int pubsubUserIsNoAuth(user *u) {
+    return u == &pubsubNoAuthUser;
+}
+
+static pubsubUserSubs *createPubsubUserSubs(void) {
+    pubsubUserSubs *subs = zmalloc(sizeof(*subs));
+    subs->channels = dictCreate(&objectKeyPointerValueDictType);
+    subs->patterns = dictCreate(&objectKeyPointerValueDictType);
+    subs->shard_channels = dictCreate(&objectKeyPointerValueDictType);
+    return subs;
+}
+
+static pubsubUserSubs *pubsubGetOrCreateUserSubs(client *c) {
+    user *key = c->user ? c->user : &pubsubNoAuthUser;
+    dictEntry *de = dictFind(c->pubsub_subscriptions, key);
+    if (de) return dictGetVal(de);
+    pubsubUserSubs *subs = createPubsubUserSubs();
+    serverAssert(dictAdd(c->pubsub_subscriptions, key, subs) == DICT_OK);
+    return subs;
+}
+
+int pubsubUserSubsIsEmpty(pubsubUserSubs *subs) {
+    return dictSize(subs->channels) == 0
+        && dictSize(subs->patterns) == 0
+        && dictSize(subs->shard_channels) == 0;
+}
+
+static dict *pubsubUserSubsGetDict(pubsubUserSubs *subs, pubsubtype type) {
+    return type.shard ? subs->shard_channels : subs->channels;
+}
+
+static size_t *pubsubClientCountPtr(client *c, pubsubtype type) {
+    return type.shard ? &c->pubsubshard_channels_count : &c->pubsub_channels_count;
+}
 
 /*
  * Get list of channels client is subscribed to.
@@ -60,7 +114,6 @@ void channelList(client *c, sds pat, kvstore *pubsub_channels);
  */
 pubsubtype pubSubType = {
     .shard = 0,
-    .clientPubSubChannels = getClientPubSubChannels,
     .subscriptionCount = clientSubscriptionsCount,
     .serverPubSubChannels = &server.pubsub_channels,
     .subscribeMsg = &shared.subscribebulk,
@@ -73,7 +126,6 @@ pubsubtype pubSubType = {
  */
 pubsubtype pubSubShardType = {
     .shard = 1,
-    .clientPubSubChannels = getClientPubSubShardChannels,
     .subscriptionCount = clientShardSubscriptionsCount,
     .serverPubSubChannels = &server.pubsubshard_channels,
     .subscribeMsg = &shared.ssubscribebulk,
@@ -204,26 +256,19 @@ int serverPubsubShardSubscriptionCount(void) {
 
 /* Return the number of channels + patterns a client is subscribed to. */
 int clientSubscriptionsCount(client *c) {
-    return dictSize(c->pubsub_channels) + dictSize(c->pubsub_patterns);
+    return (int)(c->pubsub_channels_count + c->pubsub_patterns_count);
 }
 
 /* Return the number of shard level channels a client is subscribed to. */
 int clientShardSubscriptionsCount(client *c) {
-    return dictSize(c->pubsubshard_channels);
-}
-
-dict* getClientPubSubChannels(client *c) {
-    return c->pubsub_channels;
-}
-
-dict* getClientPubSubShardChannels(client *c) {
-    return c->pubsubshard_channels;
+    return (int)c->pubsubshard_channels_count;
 }
 
 /* Return the number of pubsub + pubsub shard level channels
  * a client is subscribed to. */
 int clientTotalPubSubSubscriptionCount(client *c) {
-    return clientSubscriptionsCount(c) + clientShardSubscriptionsCount(c);
+    return (int)(c->pubsub_channels_count + c->pubsub_patterns_count
+               + c->pubsubshard_channels_count);
 }
 
 void markClientAsPubSub(client *c) {
@@ -240,6 +285,25 @@ void unmarkClientAsPubSub(client *c) {
     }
 }
 
+/* Check if a client is subscribed to a channel/shard-channel under any user. */
+static int pubsubClientIsSubscribedChannel(client *c, robj *channel, pubsubtype type) {
+    dictIterator di;
+    dictEntry *userEntry;
+    dictInitIterator(&di, c->pubsub_subscriptions);
+    while ((userEntry = dictNext(&di)) != NULL) {
+        pubsubUserSubs *subs = dictGetVal(userEntry);
+        serverAssert(subs != NULL);
+        dict *innerDict = pubsubUserSubsGetDict(subs, type);
+        serverAssert(innerDict != NULL);
+        if (dictFind(innerDict, channel)) {
+            dictResetIterator(&di);
+            return 1;
+        }
+    }
+    dictResetIterator(&di);
+    return 0;
+}
+
 /* Subscribe a client to a channel. Returns 1 if the operation succeeded, or
  * 0 if the client was already subscribed to that channel. */
 int pubsubSubscribeChannel(client *c, robj *channel, pubsubtype type) {
@@ -248,11 +312,14 @@ int pubsubSubscribeChannel(client *c, robj *channel, pubsubtype type) {
     int retval = 0;
     unsigned int slot = 0;
 
-    /* Add the channel to the client -> channels hash table */
-    dictEntryLink bucket;
-    dictEntryLink link = dictFindLink(type.clientPubSubChannels(c),channel,&bucket);
-    if (link == NULL) { /* Not yet subscribed to this channel */
+    /* Dedup: check if subscribed under any user */
+    if (!pubsubClientIsSubscribedChannel(c, channel, type)) {
         retval = 1;
+
+        /* Look up or create per-user entry for current user */
+        pubsubUserSubs *subs = pubsubGetOrCreateUserSubs(c);
+        dict *innerDict = pubsubUserSubsGetDict(subs, type);
+
         /* Add the client to the channel -> list of clients hash table */
         if (server.cluster_enabled && type.shard) {
             slot = getKeySlot(channel->ptr);
@@ -270,47 +337,83 @@ int pubsubSubscribeChannel(client *c, robj *channel, pubsubtype type) {
         }
 
         serverAssert(dictAdd(clients, c, NULL) != DICT_ERR);
-        dictSetKeyAtLink(type.clientPubSubChannels(c), channel, &bucket, 1);
+        serverAssert(dictAdd(innerDict, channel, NULL) != DICT_ERR);
         incrRefCount(channel);
+
+        (*pubsubClientCountPtr(c, type))++;
     }
     /* Notify the client */
     addReplyPubsubSubscribed(c,channel,type);
     return retval;
 }
 
+/* Remove a channel from a known inner dict + server-side reverse mapping.
+ * Does NOT scan the outer dict or delete outer entries.
+ * Caller is responsible for outer entry lifecycle. */
+static void pubsubUnsubscribeKnownChannel(client *c, dict *innerDict,
+                                          robj *channel, int notify, pubsubtype type) {
+    dictEntry *de;
+    dict *clients;
+    int slot = 0;
+
+    incrRefCount(channel);
+    serverAssert(dictDelete(innerDict, channel) == DICT_OK);
+
+    /* Remove the client from the channel -> clients list hash table */
+    if (server.cluster_enabled && type.shard) {
+        /* Compute the slot from the channel directly instead of using getKeySlot(),
+         * because the unsubscribe may be triggered by a different client, and
+         * getKeySlot() would return the cached slot of that client. */
+        slot = keyHashSlot(channel->ptr, sdslen(channel->ptr));
+    }
+    de = kvstoreDictFind(*type.serverPubSubChannels, slot, channel);
+    serverAssertWithInfo(c, NULL, de != NULL);
+    clients = dictGetVal(de);
+    serverAssertWithInfo(c, NULL, dictDelete(clients, c) == DICT_OK);
+    if (dictSize(clients) == 0) {
+        /* Free the dict and associated hash entry at all if this was
+         * the latest client, so that it will be possible to abuse
+         * Redis PUBSUB creating millions of channels. */
+        kvstoreDictDelete(*type.serverPubSubChannels, slot, channel);
+    }
+
+    serverAssert(*pubsubClientCountPtr(c, type) > 0);
+    (*pubsubClientCountPtr(c, type))--;
+
+    if (notify) {
+        addReplyPubsubUnsubscribed(c,channel,type);
+    }
+    decrRefCount(channel);
+}
+
 /* Unsubscribe a client from a channel. Returns 1 if the operation succeeded, or
  * 0 if the client was not subscribed to the specified channel. */
 int pubsubUnsubscribeChannel(client *c, robj *channel, int notify, pubsubtype type) {
-    dictEntry *de;
-    dict *clients;
     int retval = 0;
-    int slot = 0;
 
-    /* Remove the channel from the client -> channels hash table */
+    /* Remove the channel from the client's subscription bookkeeping */
     incrRefCount(channel); /* channel may be just a pointer to the same object
                             we have in the hash tables. Protect it... */
-    if (dictDelete(type.clientPubSubChannels(c),channel) == DICT_OK) {
-        retval = 1;
-        /* Remove the client from the channel -> clients list hash table */
-        if (server.cluster_enabled && type.shard) {
-            /* Compute the slot from the channel directly instead of using getKeySlot(),
-             * because the unsubscribe may be triggered by a different client, and
-             * getKeySlot() would return the cached slot of that client. */
-            slot = keyHashSlot(channel->ptr, sdslen(channel->ptr));
-        }
-        de = kvstoreDictFind(*type.serverPubSubChannels, slot, channel);
-        serverAssertWithInfo(c,NULL,de != NULL);
-        clients = dictGetVal(de);
-        serverAssertWithInfo(c, NULL, dictDelete(clients, c) == DICT_OK);
-        if (dictSize(clients) == 0) {
-            /* Free the dict and associated hash entry at all if this was
-             * the latest client, so that it will be possible to abuse
-             * Redis PUBSUB creating millions of channels. */
-            kvstoreDictDelete(*type.serverPubSubChannels, slot, channel);
+    /* Scan per-user entries to find which one holds this channel */
+    dictIterator outer;
+    dictEntry *userEntry;
+    dictInitSafeIterator(&outer, c->pubsub_subscriptions);
+    while ((userEntry = dictNext(&outer)) != NULL) {
+        pubsubUserSubs *subs = dictGetVal(userEntry);
+        dict *innerDict = pubsubUserSubsGetDict(subs, type);
+        if (dictFind(innerDict, channel)) {
+            pubsubUnsubscribeKnownChannel(c, innerDict, channel, notify, type);
+            if (pubsubUserSubsIsEmpty(subs)) {
+                dictDelete(c->pubsub_subscriptions, dictGetKey(userEntry));
+            }
+            retval = 1;
+            break;
         }
     }
+    dictResetIterator(&outer);
+
     /* Notify the client */
-    if (notify) {
+    if (!retval && notify) {
         addReplyPubsubUnsubscribed(c,channel,type);
     }
     decrRefCount(channel); /* it is finally safe to release it */
@@ -335,8 +438,25 @@ void pubsubShardUnsubscribeAllChannelsInSlot(unsigned int slot) {
         dictInitIterator(&iter, clients);
         while ((entry = dictNext(&iter)) != NULL) {
             client *c = dictGetKey(entry);
-            int retval = dictDelete(c->pubsubshard_channels, channel);
-            serverAssertWithInfo(c,channel,retval == DICT_OK);
+            /* Find and remove from the per-user entry that holds it. */
+            int found = 0;
+            dictIterator di;
+            dictEntry *userEntry;
+            dictInitSafeIterator(&di, c->pubsub_subscriptions);
+            while ((userEntry = dictNext(&di)) != NULL) {
+                pubsubUserSubs *subs = dictGetVal(userEntry);
+                if (dictDelete(subs->shard_channels, channel) == DICT_OK) {
+                    found = 1;
+                    serverAssert(c->pubsubshard_channels_count > 0);
+                    c->pubsubshard_channels_count--;
+                    if (pubsubUserSubsIsEmpty(subs)) {
+                        dictDelete(c->pubsub_subscriptions, dictGetKey(userEntry));
+                    }
+                    break;
+                }
+            }
+            dictResetIterator(&di);
+            serverAssertWithInfo(c, channel, found);
             addReplyPubsubUnsubscribed(c, channel, pubSubShardType);
             /* If the client has no other pubsub subscription,
              * move out of pubsub mode. */
@@ -350,14 +470,35 @@ void pubsubShardUnsubscribeAllChannelsInSlot(unsigned int slot) {
     kvstoreResetDictIterator(&kvs_di);
 }
 
+/* Check if a client is subscribed to a pattern under any user. */
+static int pubsubClientIsSubscribedPattern(client *c, robj *pattern) {
+    dictIterator di;
+    dictEntry *userEntry;
+    dictInitIterator(&di, c->pubsub_subscriptions);
+    while ((userEntry = dictNext(&di)) != NULL) {
+        pubsubUserSubs *subs = dictGetVal(userEntry);
+        serverAssert(subs != NULL);
+        serverAssert(subs->patterns != NULL);
+        if (dictFind(subs->patterns, pattern)) {
+            dictResetIterator(&di);
+            return 1;
+        }
+    }
+    dictResetIterator(&di);
+    return 0;
+}
+
 /* Subscribe a client to a pattern. Returns 1 if the operation succeeded, or 0 if the client was already subscribed to that pattern. */
 int pubsubSubscribePattern(client *c, robj *pattern) {
     dictEntry *de;
     dict *clients;
     int retval = 0;
 
-    if (dictAdd(c->pubsub_patterns, pattern, NULL) == DICT_OK) {
+    if (!pubsubClientIsSubscribedPattern(c, pattern)) {
         retval = 1;
+        pubsubUserSubs *subs = pubsubGetOrCreateUserSubs(c);
+
+        serverAssert(dictAdd(subs->patterns, pattern, NULL) != DICT_ERR);
         incrRefCount(pattern);
         /* Add the client to the pattern -> list of clients hash table */
         de = dictFind(server.pubsub_patterns,pattern);
@@ -369,55 +510,95 @@ int pubsubSubscribePattern(client *c, robj *pattern) {
             clients = dictGetVal(de);
         }
         serverAssert(dictAdd(clients, c, NULL) != DICT_ERR);
+        c->pubsub_patterns_count++;
     }
     /* Notify the client */
     addReplyPubsubPatSubscribed(c,pattern);
     return retval;
 }
 
-/* Unsubscribe a client from a channel. Returns 1 if the operation succeeded, or
- * 0 if the client was not subscribed to the specified channel. */
-int pubsubUnsubscribePattern(client *c, robj *pattern, int notify) {
+/* Helper: unsubscribe a pattern from a known inner dict + server-side mapping.
+ * Does NOT scan the outer dict or delete outer entries. */
+static void pubsubUnsubscribeKnownPattern(client *c, dict *innerDict,
+                                          robj *pattern, int notify) {
     dictEntry *de;
     dict *clients;
+
+    incrRefCount(pattern);
+    serverAssert(dictDelete(innerDict, pattern) == DICT_OK);
+
+    /* Remove the client from the pattern -> clients list hash table */
+    de = dictFind(server.pubsub_patterns,pattern);
+    serverAssertWithInfo(c,NULL,de != NULL);
+    clients = dictGetVal(de);
+    serverAssertWithInfo(c, NULL, dictDelete(clients, c) == DICT_OK);
+    if (dictSize(clients) == 0) {
+        /* Free the dict and associated hash entry at all if this was
+         * the latest client. */
+        dictDelete(server.pubsub_patterns,pattern);
+    }
+
+    serverAssert(c->pubsub_patterns_count > 0);
+    c->pubsub_patterns_count--;
+
+    if (notify) addReplyPubsubPatUnsubscribed(c,pattern);
+    decrRefCount(pattern);
+}
+
+/* Unsubscribe a client from a pattern. Returns 1 if the operation succeeded, or
+ * 0 if the client was not subscribed to the specified pattern. */
+int pubsubUnsubscribePattern(client *c, robj *pattern, int notify) {
     int retval = 0;
 
     incrRefCount(pattern); /* Protect the object. May be the same we remove */
-    if (dictDelete(c->pubsub_patterns, pattern) == DICT_OK) {
-        retval = 1;
-        /* Remove the client from the pattern -> clients list hash table */
-        de = dictFind(server.pubsub_patterns,pattern);
-        serverAssertWithInfo(c,NULL,de != NULL);
-        clients = dictGetVal(de);
-        serverAssertWithInfo(c, NULL, dictDelete(clients, c) == DICT_OK);
-        if (dictSize(clients) == 0) {
-            /* Free the dict and associated hash entry at all if this was
-             * the latest client. */
-            dictDelete(server.pubsub_patterns,pattern);
+
+    dictIterator outer;
+    dictEntry *userEntry;
+    dictInitSafeIterator(&outer, c->pubsub_subscriptions);
+    while ((userEntry = dictNext(&outer)) != NULL) {
+        pubsubUserSubs *subs = dictGetVal(userEntry);
+        if (dictFind(subs->patterns, pattern)) {
+            pubsubUnsubscribeKnownPattern(c, subs->patterns, pattern, notify);
+            if (pubsubUserSubsIsEmpty(subs)) {
+                dictDelete(c->pubsub_subscriptions, dictGetKey(userEntry));
+            }
+            retval = 1;
+            break;
         }
     }
+    dictResetIterator(&outer);
     /* Notify the client */
-    if (notify) addReplyPubsubPatUnsubscribed(c,pattern);
+    if (!retval && notify) addReplyPubsubPatUnsubscribed(c,pattern);
     decrRefCount(pattern);
     return retval;
 }
 
-/* Unsubscribe from all the channels. Return the number of channels the
- * client was subscribed to. */
-int pubsubUnsubscribeAllChannelsInternal(client *c, int notify, pubsubtype type) {
+/* Unsubscribe from all the channels of a given type. Return the number of
+ * channels the client was subscribed to. */
+static int pubsubUnsubscribeAllChannelsInternal(client *c, int notify, pubsubtype type) {
     int count = 0;
-    if (dictSize(type.clientPubSubChannels(c)) > 0) {
-        dictIterator di;
-        dictEntry *de;
-
-        dictInitSafeIterator(&di, type.clientPubSubChannels(c));
-        while((de = dictNext(&di)) != NULL) {
-            robj *channel = dictGetKey(de);
-
-            count += pubsubUnsubscribeChannel(c,channel,notify,type);
+    dictIterator outer;
+    dictEntry *userEntry;
+    dictInitSafeIterator(&outer, c->pubsub_subscriptions);
+    while ((userEntry = dictNext(&outer)) != NULL) {
+        pubsubUserSubs *subs = dictGetVal(userEntry);
+        dict *innerDict = pubsubUserSubsGetDict(subs, type);
+        if (dictSize(innerDict) > 0) {
+            dictIterator inner;
+            dictEntry *de;
+            dictInitSafeIterator(&inner, innerDict);
+            while ((de = dictNext(&inner)) != NULL) {
+                robj *channel = dictGetKey(de);
+                pubsubUnsubscribeKnownChannel(c, innerDict, channel, notify, type);
+                count++;
+            }
+            dictResetIterator(&inner);
         }
-        dictResetIterator(&di);
+        if (pubsubUserSubsIsEmpty(subs)) {
+            dictDelete(c->pubsub_subscriptions, dictGetKey(userEntry));
+        }
     }
+    dictResetIterator(&outer);
     /* We were subscribed to nothing? Still reply to the client. */
     if (notify && count == 0) {
         addReplyPubsubUnsubscribed(c,NULL,type);
@@ -446,17 +627,27 @@ int pubsubUnsubscribeShardAllChannels(client *c, int notify) {
 int pubsubUnsubscribeAllPatterns(client *c, int notify) {
     int count = 0;
 
-    if (dictSize(c->pubsub_patterns) > 0) {
-        dictIterator di;
-        dictEntry *de;
-
-        dictInitSafeIterator(&di, c->pubsub_patterns);
-        while ((de = dictNext(&di)) != NULL) {
-            robj *pattern = dictGetKey(de);
-            count += pubsubUnsubscribePattern(c, pattern, notify);
+    dictIterator outer;
+    dictEntry *userEntry;
+    dictInitSafeIterator(&outer, c->pubsub_subscriptions);
+    while ((userEntry = dictNext(&outer)) != NULL) {
+        pubsubUserSubs *subs = dictGetVal(userEntry);
+        if (dictSize(subs->patterns) > 0) {
+            dictIterator inner;
+            dictEntry *de;
+            dictInitSafeIterator(&inner, subs->patterns);
+            while ((de = dictNext(&inner)) != NULL) {
+                robj *pattern = dictGetKey(de);
+                pubsubUnsubscribeKnownPattern(c, subs->patterns, pattern, notify);
+                count++;
+            }
+            dictResetIterator(&inner);
         }
-        dictResetIterator(&di);
+        if (pubsubUserSubsIsEmpty(subs)) {
+            dictDelete(c->pubsub_subscriptions, dictGetKey(userEntry));
+        }
     }
+    dictResetIterator(&outer);
 
     /* We were subscribed to nothing? Still reply to the client. */
     if (notify && count == 0) addReplyPubsubPatUnsubscribed(c,NULL);
@@ -755,13 +946,57 @@ void sunsubscribeCommand(client *c) {
 }
 
 size_t pubsubMemOverhead(client *c) {
-    /* PubSub patterns */
-    size_t mem = dictMemUsage(c->pubsub_patterns);
-    /* Global PubSub channels */
-    mem += dictMemUsage(c->pubsub_channels);
-    /* Sharded PubSub channels */
-    mem += dictMemUsage(c->pubsubshard_channels);
+    size_t mem = dictMemUsage(c->pubsub_subscriptions);
+    dictIterator di;
+    dictEntry *de;
+    dictInitIterator(&di, c->pubsub_subscriptions);
+    while ((de = dictNext(&di)) != NULL) {
+        pubsubUserSubs *subs = dictGetVal(de);
+        mem += zmalloc_size(subs);
+        mem += dictMemUsage(subs->channels);
+        mem += dictMemUsage(subs->patterns);
+        mem += dictMemUsage(subs->shard_channels);
+    }
+    dictResetIterator(&di);
     return mem;
+}
+
+/* Re-key c->pubsub_subscriptions from old user pointers to new user pointers
+ * after ACL LOAD. Called only after phase 1 validation has confirmed the client
+ * survives (all provenance users still exist with acceptable permissions).
+ *
+ * Builds a new dict with new user* keys and transfers ownership of the
+ * pubsubUserSubs values. The old dict is released without value destructors. */
+void pubsubRekeySubscriptionsForACLLoad(client *c) {
+    dict *new_dict = dictCreate(&pubsubSubscriptionsDictType);
+
+    /* Walk the old dict and re-insert each entry under the corresponding
+     * new user pointer. old_user_ptr is still alive here (old_users rax
+     * is freed after the full client walk), so ->name is safe to read. */
+    dictIterator di;
+    dictEntry *entry;
+    dictInitIterator(&di, c->pubsub_subscriptions);
+    while ((entry = dictNext(&di)) != NULL) {
+        user *old_user_ptr = dictGetKey(entry);
+        pubsubUserSubs *subs = dictGetVal(entry);
+
+        if (pubsubUserIsNoAuth(old_user_ptr)) {
+            /* Sentinel key is a stable static pointer — carry it as-is. */
+            serverAssert(dictAdd(new_dict, old_user_ptr, subs) == DICT_OK);
+        } else {
+            user *new_user = ACLGetUserByName(old_user_ptr->name, sdslen(old_user_ptr->name));
+            serverAssert(new_user != NULL);
+            serverAssert(dictAdd(new_dict, new_user, subs) == DICT_OK);
+        }
+    }
+    dictResetIterator(&di);
+
+    /* Swap the old dict out without freeing the values — new_dict now owns
+     * them. We temporarily switch the old dict's type to one with no
+     * destructors so dictRelease only frees the table structure. */
+    c->pubsub_subscriptions->type = &pubsubNoDestructorDictType;
+    dictRelease(c->pubsub_subscriptions);
+    c->pubsub_subscriptions = new_dict;
 }
 
 int pubsubTotalSubscriptions(void) {

@@ -499,6 +499,11 @@ void ACLFreeUserAndKillClients(user *u) {
              * more defensive to set the default user and put
              * it in non authenticated mode. */
             deauthenticateAndCloseClient(c);
+            continue;
+        }
+        /* Kill clients that still hold subscriptions from the deleted user */
+        if (dictFind(c->pubsub_subscriptions, u)) {
+            deauthenticateAndCloseClient(c);
         }
     }
     ACLFreeUser(u);
@@ -521,6 +526,14 @@ void ACLCopyUser(user *dst, user *src) {
         /* if src is NULL, we set it to NULL, if not, need to increment reference count */
         incrRefCount(dst->acl_string);
     }
+}
+
+/* Set the user for a client, performing any necessary bookkeeping such as
+ * updating broadcast tracking state for the user switch. */
+void clientSetUser(client *c, user *new_user) {
+    user *old = c->user;
+    c->user = new_user;
+    trackingBroadcastPostUserSwitch(c, old);
 }
 
 /* Given a command ID, this function set by reference 'word' and 'bit'
@@ -1497,7 +1510,7 @@ void addAuthErrReply(client *c, robj *err) {
 int checkPasswordBasedAuth(client *c, robj *username, robj *password) {
     if (ACLCheckUserCredentials(username,password) == C_OK) {
         c->authenticated = 1;
-        c->user = ACLGetUserByName(username->ptr,sdslen(username->ptr));
+        clientSetUser(c, ACLGetUserByName(username->ptr,sdslen(username->ptr)));
         moduleNotifyUserChanged(c);
         return AUTH_OK;
     } else {
@@ -1969,57 +1982,52 @@ list *getUpcomingChannelList(user *new, user *original) {
     return upcoming;
 }
 
-/* Check if the client should be killed because it is subscribed to channels that were
- * permitted in the past, are not in the `upcoming` channel list. */
-int ACLShouldKillPubsubClient(client *c, list *upcoming) {
+/* Check if a specific user's subscriptions violate the given channel list.
+ * Returns 1 if any violation is found, 0 otherwise. */
+static int ACLShouldKillForUserSubs(pubsubUserSubs *subs, list *upcoming) {
+    serverAssert(!pubsubUserSubsIsEmpty(subs));
     robj *o;
     int kill = 0;
+    dictIterator di;
+    dictEntry *de;
 
-    if (getClientType(c) == CLIENT_TYPE_PUBSUB) {
-        /* Check for pattern violations. */
-        dictIterator di;
-        dictEntry *de;
-        dictInitIterator(&di, c->pubsub_patterns);
+    /* Check for pattern violations. */
+    dictInitIterator(&di, subs->patterns);
+    while (!kill && ((de = dictNext(&di)) != NULL)) {
+        o = dictGetKey(de);
+        int res = ACLCheckChannelAgainstList(upcoming, o->ptr, sdslen(o->ptr), 1);
+        kill = (res == ACL_DENIED_CHANNEL);
+    }
+    dictResetIterator(&di);
+
+    /* Check for global channel violations. */
+    if (!kill) {
+        dictInitIterator(&di, subs->channels);
         while (!kill && ((de = dictNext(&di)) != NULL)) {
             o = dictGetKey(de);
-            int res = ACLCheckChannelAgainstList(upcoming, o->ptr, sdslen(o->ptr), 1);
+            int res = ACLCheckChannelAgainstList(upcoming, o->ptr, sdslen(o->ptr), 0);
             kill = (res == ACL_DENIED_CHANNEL);
         }
         dictResetIterator(&di);
-
-        /* Check for channel violations. */
-        if (!kill) {
-            /* Check for global channels violation. */
-            dictInitIterator(&di, c->pubsub_channels);
-
-            while (!kill && ((de = dictNext(&di)) != NULL)) {
-                o = dictGetKey(de);
-                int res = ACLCheckChannelAgainstList(upcoming, o->ptr, sdslen(o->ptr), 0);
-                kill = (res == ACL_DENIED_CHANNEL);
-            }
-            dictResetIterator(&di);
-        }
-        if (!kill) {
-            /* Check for shard channels violation. */
-            dictInitIterator(&di, c->pubsubshard_channels);
-            while (!kill && ((de = dictNext(&di)) != NULL)) {
-                o = dictGetKey(de);
-                int res = ACLCheckChannelAgainstList(upcoming, o->ptr, sdslen(o->ptr), 0);
-                kill = (res == ACL_DENIED_CHANNEL);
-            }
-            dictResetIterator(&di);
-        }
-
-        if (kill) {
-            return 1;
-        }
     }
-    return 0;
+
+    /* Check for shard channel violations. */
+    if (!kill) {
+        dictInitIterator(&di, subs->shard_channels);
+        while (!kill && ((de = dictNext(&di)) != NULL)) {
+            o = dictGetKey(de);
+            int res = ACLCheckChannelAgainstList(upcoming, o->ptr, sdslen(o->ptr), 0);
+            kill = (res == ACL_DENIED_CHANNEL);
+        }
+        dictResetIterator(&di);
+    }
+
+    return kill;
 }
 
 /* Check if the user's existing pub/sub clients violate the ACL pub/sub
  * permissions specified via the upcoming argument, and kill them if so. */
-void ACLKillPubsubClientsIfNeeded(user *new, user *original) {
+static void ACLKillPubsubClientsIfNeeded(user *new, user *original) {
     /* Do nothing if there are no subscribers. */
     if (pubsubTotalSubscriptions() == 0)
         return;
@@ -2033,14 +2041,16 @@ void ACLKillPubsubClientsIfNeeded(user *new, user *original) {
     listNode *ln;
 
     /* Permissions have changed, so we need to iterate through all
-     * the clients and disconnect those that are no longer valid.
-     * Scan all connected clients to find the user's pub/subs. */
+     * the clients and disconnect those that hold subscriptions
+     * created under this user that are no longer valid. */
     listRewind(server.clients,&li);
     while ((ln = listNext(&li)) != NULL) {
         client *c = listNodeValue(ln);
-        if (c->user != original)
-            continue;
-        if (ACLShouldKillPubsubClient(c, channels))
+        if (getClientType(c) != CLIENT_TYPE_PUBSUB) continue;
+        dictEntry *de = dictFind(c->pubsub_subscriptions, original);
+        if (!de) continue;
+        pubsubUserSubs *subs = dictGetVal(de);
+        if (ACLShouldKillForUserSubs(subs, channels))
             deauthenticateAndCloseClient(c);
     }
 
@@ -2441,7 +2451,15 @@ sds ACLLoadFromFile(const char *filename) {
     if (sdslen(errors) == 0) {
         /* The default user pointer is referenced in different places: instead
          * of replacing such occurrences it is much simpler to copy the new
-         * default user configuration in the old one. */
+         * default user configuration in the old one. Snapshot the old default
+         * into old_users before mutation so the provenance loop can compare
+         * against the pre-load permissions. */
+        user *old_default_copy = zmalloc(sizeof(user));
+        memset(old_default_copy, 0, sizeof(user));
+        serverAssert(DefaultUser);
+        old_default_copy->name = sdsdup(DefaultUser->name);
+        ACLCopyUser(old_default_copy, DefaultUser);
+
         user *new_default = ACLGetUserByName("default",7);
         if (!new_default) {
             new_default = ACLCreateDefaultUser();
@@ -2450,7 +2468,7 @@ sds ACLLoadFromFile(const char *filename) {
         ACLCopyUser(DefaultUser,new_default);
         ACLFreeUser(new_default);
         raxInsert(Users,(unsigned char*)"default",7,DefaultUser,NULL);
-        raxRemove(old_users,(unsigned char*)"default",7,NULL);
+        raxInsert(old_users,(unsigned char*)"default",7,old_default_copy,NULL);
 
         /* If there are some subscribers, we need to check if we need to drop some clients. */
         rax *user_channels = NULL;
@@ -2467,21 +2485,73 @@ sds ACLLoadFromFile(const char *filename) {
             /* a MASTER client can do everything (and user = NULL) so we can skip it */
             if (c->flags & CLIENT_MASTER)
                 continue;
-            user *original = c->user;
-            list *channels = NULL;
-            user *new = ACLGetUserByName(c->user->name, sdslen(c->user->name));
-            if (new && user_channels) {
-                if (!raxFind(user_channels, (unsigned char*)(new->name), sdslen(new->name), (void**)&channels)) {
-                    channels = getUpcomingChannelList(new, original);
-                    raxInsert(user_channels, (unsigned char*)(new->name), sdslen(new->name), channels, NULL);
-                }
-            }
-            /* When the new channel list is NULL, it means the new user's channel list is a superset of the old user's list. */
-            if (!new || (channels && ACLShouldKillPubsubClient(c, channels))) {
+
+            /* Reassign c->user to the new user object (or kill if gone). */
+            user *new_current = ACLGetUserByName(c->user->name, sdslen(c->user->name));
+            if (!new_current) {
                 deauthenticateAndCloseClient(c);
                 continue;
             }
-            c->user = new;
+
+            /* Server and client-side subscription bookkeeping move in lockstep,
+             * so if the server has zero subscriptions (user_channels not
+             * allocated) no client can hold any either. Assert that here since
+             * the block below relies on it to gate validation and re-keying. */
+            serverAssert(user_channels || dictSize(c->pubsub_subscriptions) == 0);
+
+            /* Phase 1: Validate provenance entries (read-only, no mutation).
+             * Old user pointers are still alive — old_users is freed after
+             * the walk — so old_user_ptr->name is safe to dereference. */
+            if (user_channels) {
+                int must_kill = 0;
+                dictIterator di;
+                dictEntry *entry;
+                dictInitIterator(&di, c->pubsub_subscriptions);
+                while ((entry = dictNext(&di)) != NULL) {
+                    user *old_user_ptr = dictGetKey(entry);
+                    if (pubsubUserIsNoAuth(old_user_ptr)) continue;
+                    sds prov_username = old_user_ptr->name;
+
+                    user *new_prov = ACLGetUserByName(prov_username, sdslen(prov_username));
+                    if (!new_prov) {
+                        must_kill = 1;
+                        break;
+                    }
+
+                    list *channels = NULL;
+                    if (!raxFind(user_channels, (unsigned char*)prov_username, sdslen(prov_username), (void**)&channels)) {
+                        user *old_prov = NULL;
+                        raxFind(old_users, (unsigned char*)prov_username, sdslen(prov_username), (void**)&old_prov);
+                        if (!old_prov) {
+                            must_kill = 1;
+                            break;
+                        }
+                        channels = getUpcomingChannelList(new_prov, old_prov);
+                        raxInsert(user_channels, (unsigned char*)prov_username, sdslen(prov_username), channels, NULL);
+                    }
+
+                    if (channels != NULL) {
+                        pubsubUserSubs *subs = dictGetVal(entry);
+                        if (ACLShouldKillForUserSubs(subs, channels)) {
+                            must_kill = 1;
+                            break;
+                        }
+                    }
+                }
+                dictResetIterator(&di);
+
+                if (must_kill) {
+                    deauthenticateAndCloseClient(c);
+                    continue;
+                }
+
+                /* Phase 2: Client survived — re-key provenance entries from old
+                 * user pointers to new user pointers, then reassign c->user. */
+                if (dictSize(c->pubsub_subscriptions) > 0) {
+                    pubsubRekeySubscriptionsForACLLoad(c);
+                }
+            }
+            clientSetUser(c, new_current);
         }
 
         if (user_channels)
@@ -3241,7 +3311,7 @@ static void internalAuth(client *c) {
         c->authenticated = 1;
         /* Set the user to the unrestricted user, if it is not already set (default). */
         if (c->user != NULL) {
-            c->user = NULL;
+            clientSetUser(c, NULL);
             moduleNotifyUserChanged(c);
         }
         addReply(c, shared.ok);
