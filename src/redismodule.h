@@ -1500,6 +1500,13 @@ REDISMODULE_API int (*RedisModule_GetKeyMeta)(RedisModuleKeyMetaClassId id, Redi
 
 #define RedisModule_IsAOFClient(id) ((id) == UINT64_MAX)
 
+/* NULL-safe wrapper for RedisModule_FreeString. Modules can use this macro
+ * to avoid explicit NULL checks before freeing optional strings.
+ * This macro is compiled into the module, so it works with any Redis version. */
+#define RedisModule_FreeStringSafe(ctx, str) do { \
+    if ((str) != NULL) RedisModule_FreeString((ctx), (str)); \
+} while (0)
+
 /* This is included inline inside each Redis module. */
 static int RedisModule_Init(RedisModuleCtx *ctx, const char *name, int ver, int apiver) REDISMODULE_ATTR_UNUSED;
 static int RedisModule_Init(RedisModuleCtx *ctx, const char *name, int ver, int apiver) {
