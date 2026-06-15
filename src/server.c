@@ -7404,8 +7404,22 @@ void closeChildUnusedResourceAfterFork(void) {
 
 /* purpose is one of CHILD_TYPE_ types */
 int redisFork(int purpose) {
+    /* Let multi-threaded modules reach a fork-safe point: a background thread
+     * holding a lock (e.g. the allocator lock) at fork() time would deadlock the
+     * child. Handlers run synchronously and resume on FORK_CHILD_BORN/CANCELLED.
+     * Fired before the exclusivity check below so a handler that itself forks is
+     * caught there rather than racing into a second mutually-exclusive child. */
+    moduleFireServerEvent(REDISMODULE_EVENT_FORK_CHILD,
+                          REDISMODULE_SUBEVENT_FORK_CHILD_PRE,
+                          NULL);
+
     if (isMutuallyExclusiveChildType(purpose)) {
         if (hasActiveChildProcess()) {
+            /* Child already running (possibly started by the PRE handler): the
+             * fork won't happen, so let modules resume. */
+            moduleFireServerEvent(REDISMODULE_EVENT_FORK_CHILD,
+                                  REDISMODULE_SUBEVENT_FORK_CHILD_CANCELLED,
+                                  NULL);
             errno = EEXIST;
             return -1;
         }
@@ -7440,6 +7454,11 @@ int redisFork(int purpose) {
         if (childpid == -1) {
             int fork_errno = errno;
             if (isMutuallyExclusiveChildType(purpose)) closeChildInfoPipe();
+            /* The fork we prepared for did not happen; let modules resume the
+             * background threads they quiesced on FORK_CHILD_PRE. */
+            moduleFireServerEvent(REDISMODULE_EVENT_FORK_CHILD,
+                                  REDISMODULE_SUBEVENT_FORK_CHILD_CANCELLED,
+                                  NULL);
             errno = fork_errno;
             return -1;
         }
